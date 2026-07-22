@@ -1,0 +1,9 @@
+openai
+python-dotenv
+pyyaml
+langgraph
+langchain-core
+pydantic
+datasets
+pytest
+tqdm
