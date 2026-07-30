@@ -476,26 +476,63 @@ Previous evaluation, if any:
 {prior_evaluation}
 
 Plan requirements:
-1. Select only useful tools from the available tool list and avoid distractor tools.
-2. Cover Agentic RAG step2 query optimization, step3 retrieval, step4 post-processing, and step5 sufficiency/relevance evaluation whenever matching tools exist.
-3. Include explicit step dependencies and parameter sources.
-4. If iterative retrieval may be needed, include evaluation-driven follow-up steps within the bounded iteration requirement.
-5. Do not generate the final answer and do not call tools.
+1. Use only exact tool names from Available tools JSON and avoid distractor tools.
+2. Include at least one query-optimization tool, at least one retrieval tool, and at least one post-retrieval tool.
+3. End with exactly one generate_answer followed immediately by exactly one critique_answer. critique_answer must be the final planned tool step.
+4. critique_answer must be the final planned tool step.
+5. The current plan must contain exactly one complete execution cycle.
+6. Do not pre-expand future retrieval rounds or conditional branches in the current plan.
+7. Multi-round complexity is completed across LangGraph replans triggered when critique_answer rejects an answer.
+8. A single-cycle plan must not be rejected merely because the overall complexity is configured as T2.
+9. When Previous evaluation contains hard issues, revise only the related steps and preserve all other valid steps.
+10. Soft issues are optional suggestions and must not trigger a full-plan rewrite.
+11. Every required argument must be present. Use depends_on and parameter_sources to identify its source.
+12. Symbolic references such as $user_query, $step_1.output, and $step_1.output.FIELD are valid when the referenced step exists and precedes the current step.
+13. Do not answer the user directly while planning. Include generate_answer as a planned tool step. Do not call tools.
 
 Return format:
 <plan>
-[{{"step_id":1,"stage":"query_optimization","tool_name":"ToolName","arguments":{{}},"purpose":"why this step is needed","depends_on":[],"parameter_sources":{{"arg":"input or prior step"}}}}]
+[{{"step_id":1,"stage":"query_optimization","tool_name":"rewrite_query","arguments":{{"query":"$user_query"}},"purpose":"Optimize the user query for retrieval.","depends_on":[],"parameter_sources":{{"query":"$user_query"}}}},
+ {{"step_id":2,"stage":"retrieval","tool_name":"retrieve_dense","arguments":{{"request":{{"original_query":"$user_query","retrieval_query":"$step_1.output"}}}},"purpose":"Retrieve evidence for the optimized query.","depends_on":[1],"parameter_sources":{{"request.original_query":"$user_query","request.retrieval_query":"$step_1.output"}}}},
+ {{"step_id":3,"stage":"post_retrieval","tool_name":"rerank","arguments":{{"evidence_list":"$step_2.output"}},"purpose":"Rerank retrieved evidence by relevance.","depends_on":[2],"parameter_sources":{{"evidence_list":"$step_2.output"}}}},
+ {{"step_id":4,"stage":"answer_generation","tool_name":"generate_answer","arguments":{{"query":"$user_query","evidence":"$step_3.output"}},"purpose":"Generate an answer grounded in the reranked evidence.","depends_on":[3],"parameter_sources":{{"query":"$user_query","evidence":"$step_3.output"}}}},
+ {{"step_id":5,"stage":"answer_critique","tool_name":"critique_answer","arguments":{{"query":"$user_query","answer":"$step_4.output.answer","evidence":"$step_3.output"}},"purpose":"Evaluate the generated answer against the query and evidence.","depends_on":[3,4],"parameter_sources":{{"query":"$user_query","answer":"$step_4.output.answer","evidence":"$step_3.output"}}}}]
 </plan>"""
 
 plan_evaluation_system_prompt = '''
-You are a strict evaluator for a planned Agentic RAG tool trajectory. Evaluate the plan before any execution. Return only one <plan_evaluation> XML block containing a JSON object."
+You are a strict but objective evaluator for an Agentic RAG execution plan.
+
+The current plan has already passed deterministic checks for:
+- tool legality
+- mandatory stages
+- required argument presence
+- generate_answer / critique_answer closure order
+
+Do not re-evaluate or reject any of those items.
+
+The current plan intentionally contains exactly one execution cycle. Configured multi-round targets are completed by LangGraph across critique-driven replans. Do not reject the current plan because it does not statically include future retrieval rounds.
+
+Only explicit, execution-blocking semantic problems may be hard issues. When uncertain, classify the concern as a soft issue.
+
+Evaluate the plan using both the user query and the supplied task background. Do not reject a plan merely because the user query is short, colloquial, or ambiguous when the task background resolves that ambiguity.
+
+Return only one <plan_evaluation> XML block containing valid JSON.
 '''
 
 plan_evaluation_user_prompt = """User query:
 {fuzzy_task}
 
+Task background:
+{task_background}
+
+High-level workflow:
+{initial_workflow}
+
 Policy/restrictions:
 {restrict}
+
+Complexity requirement:
+{complexity_summary}
 
 Available tools JSON:
 {available_tools}
@@ -503,11 +540,25 @@ Available tools JSON:
 Plan JSON:
 {plan_json}
 
-Evaluate these dimensions: tool legality, required parameters, process coverage, dependency correctness, distractor-tool avoidance, iteration design, and policy compliance. Whether valid or invalid, give concrete reasons.
+Hard issues are limited to:
+1. The plan explicitly violates the supplied restriction.
+2. The plan is clearly unrelated to the user query even after the task background is considered.
+3. A dependency clearly references a nonexistent or future step, or information that no preceding step can produce.
+
+Do not report unknown tools, missing mandatory stages, missing required arguments, generate/critique closure order, or the absence of future retrieval rounds as hard issues. Those structural checks are outside your evaluation scope.
+
+Soft issues include:
+1. Another retrieval tool might perform better.
+2. A later runtime replan could broaden retrieval coverage.
+3. A valid step might be redundant.
+4. The plan could be more efficient or more detailed.
+5. Data-source descriptions could be clearer while the plan remains executable.
+
+Soft issues must not make the plan invalid. Set is_valid to true when hard_issues is empty and false when hard_issues is not empty. Whether valid or invalid, give concrete reasons.
 
 Return format:
 <plan_evaluation>
-{{"is_valid": true, "reasons": ["..."], "issues": [], "revision_suggestions": []}}
+{{"is_valid": true, "hard_issues": [], "soft_issues": [], "reasons": ["..."], "revision_suggestions": []}}
 </plan_evaluation>"""
 
 execute_plan_preapproved_prompt = """## Pre-approved execution plan

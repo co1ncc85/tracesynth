@@ -255,6 +255,13 @@ def build_failure_record(
         "exception_type": final_state.get("exception_type"),
         "exception_message": final_state.get("exception_message"),
         "failure_graph": final_state.get("failure_graph"),
+        "plan": final_state.get("plan"),
+        "plan_evaluation": final_state.get("plan_evaluation"),
+        "plan_is_valid": final_state.get("plan_is_valid"),
+        "plan_revision_count": final_state.get("plan_revision_count"),
+        "max_plan_revisions": final_state.get("max_plan_revisions"),
+        "current_plan_step": final_state.get("current_plan_step"),
+        "solver_turn_count": final_state.get("solver_turn_count"),
     }
 
     node_trace = final_state.get("node_trace")

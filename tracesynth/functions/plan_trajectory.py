@@ -43,11 +43,32 @@ def _parse_plan_response(content: str) -> List[Dict[str, Any]]:
         step.setdefault("stage", "")
         step.setdefault("purpose", "")
         step.setdefault("depends_on", [])
+        step.setdefault("parameter_sources", {})
+        if not isinstance(step["depends_on"], list):
+            raise ParseError(f"plan[{index}].depends_on must be a list")
+        if not isinstance(step["parameter_sources"], dict):
+            raise ParseError(
+                f"plan[{index}].parameter_sources must be an object"
+            )
     return plan
 
 
 def _tools_for_prompt(checked_tools: List[Dict[str, Any]]) -> str:
     return json.dumps(checked_tools, ensure_ascii=False, indent=2)
+
+
+def _build_runtime_plan_complexity(
+    complexity: SynthesisComplexity,
+) -> str:
+    prompt_vars = complexity.to_prompt_vars()
+    return (
+        "Overall runtime iteration target: "
+        f"{prompt_vars['max_iterations']}. "
+        "This target applies to the complete LangGraph runtime across "
+        "critique-driven replans, not to the current static plan. "
+        "The current plan must contain exactly one execution cycle. "
+        "Future retrieval rounds must not be required in this plan."
+    )
 
 
 def _build_plan_messages(state: AgentState, complexity: SynthesisComplexity) -> List[Dict[str, str]]:
@@ -65,7 +86,7 @@ def _build_plan_messages(state: AgentState, complexity: SynthesisComplexity) -> 
                 task_background=state.get("task_background", ""),
                 initial_workflow=state.get("initial_workflow", ""),
                 restrict=state.get("restrict", ""),
-                complexity_summary=complexity.to_prompt_vars()["complexity_summary"],
+                complexity_summary=_build_runtime_plan_complexity(complexity),
                 available_tools=_tools_for_prompt(state["checked_tools"]),
                 prior_evaluation=json.dumps(prior_evaluation, ensure_ascii=False),
             ) + (
@@ -78,5 +99,8 @@ def _build_plan_messages(state: AgentState, complexity: SynthesisComplexity) -> 
             ),
         },
     ]
+
+
+build_runtime_plan_complexity = _build_runtime_plan_complexity
 
 

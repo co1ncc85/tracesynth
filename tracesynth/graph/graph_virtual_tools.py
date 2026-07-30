@@ -9,7 +9,7 @@ from typing import TypedDict, List, Dict, Any
 from langgraph.graph import StateGraph, END
 from langchain_core.runnables import RunnableConfig
 
-from tracesynth.configuration import ModelConfiguration, SynthesisComplexity, parse_range
+from tracesynth.configuration import ModelConfiguration, SynthesisComplexity
 from tracesynth.io import (
     validate_seed_info,
     extract_predicted_answer,
@@ -21,13 +21,21 @@ from tracesynth.functions import (
 )
 from tracesynth.functions.call_llms import ParseError, call_and_parse
 from tracesynth.functions.fuzzy_task import is_supervised_seed
-from tracesynth.functions.plan_trajectory import _build_plan_messages, _parse_plan_response
+from tracesynth.functions.plan_trajectory import (
+    _build_plan_messages,
+    _build_runtime_plan_complexity,
+    _parse_plan_response,
+)
 from tracesynth.functions.execute_plan import _initial_solve_history_from_plan, _generate_final_answer_from_plan, _format_planned_tool_message
-from tracesynth.functions.evaluate_plan import validate_tool_call, _build_plan_evaluation_messages, _parse_plan_evaluation_response
+from tracesynth.functions.evaluate_plan import (
+    _basic_plan_validation as _validate_plan_deterministically,
+    _build_plan_evaluation_messages,
+    _parse_plan_evaluation_response,
+    validate_tool_call,
+)
 from tracesynth.fixed_tools import (
     CRITIQUE_TOOL_NAME,
     build_fixed_tool_catalog,
-    validate_fixed_plan_sequence,
 )
 from tracesynth.graph.node_utils import (
     AgentState,
@@ -225,20 +233,7 @@ def plan_trajectory_node(state: AgentState, config: RunnableConfig):
 
 
 def _basic_plan_validation(plan: List[Dict[str, Any]], checked_tools: List[Dict[str, Any]]) -> List[str]:
-    issues = validate_fixed_plan_sequence(plan)
-    tool_names = {tool.get("name") for tool in checked_tools}
-    for index, step in enumerate(plan):
-        tool_name = step.get("tool_name")
-        if tool_name not in tool_names:
-            issues.append(f"plan[{index}] references unknown tool: {tool_name}")
-        tool_call = json.dumps(
-            {"name": tool_name, "arguments": step.get("arguments", {})},
-            ensure_ascii=False,
-        )
-        is_valid, error = validate_tool_call(tool_call, checked_tools)
-        if not is_valid:
-            issues.append(f"plan[{index}] invalid tool call: {error}")
-    return issues
+    return _validate_plan_deterministically(plan, checked_tools)
 
 
 def evaluate_plan_node(state: AgentState, config: RunnableConfig):
@@ -247,33 +242,42 @@ def evaluate_plan_node(state: AgentState, config: RunnableConfig):
     if state["breaked"]:
         return {}
 
-    step_config = create_step_config(config, "EvaluatePlanAgent")
-    cfg = ModelConfiguration.from_runnable_config(step_config)
-    evaluation, _ = call_and_parse(
-        cfg,
-        _build_plan_evaluation_messages(state),
-        _parse_plan_evaluation_response,
-        step_name="EvaluatePlanAgent",
-    )
-    if evaluation is None:
-        logger.error("EvaluatePlanAgent returned invalid evaluation JSON")
-        return build_failure(
-            "EvaluatePlanAgent returned invalid evaluation JSON",
-            **{
-                "plan": state.get("plan", []),
-                "plan_evaluation": state.get("plan_evaluation", {}),
-            },
-        )
-
-    basic_issues = _basic_plan_validation(state.get("plan", []), state["checked_tools"])
+    plan = state.get("plan", [])
+    basic_issues = _basic_plan_validation(plan, state["checked_tools"])
     if basic_issues:
-        # LLM 评估可能漏掉结构性错误，因此再用确定性校验强制拦截未知工具和缺参计划。
         logger.warning(basic_issues)
-        evaluation["is_valid"] = False
-        evaluation.setdefault("issues", [])
-        evaluation["issues"].extend(basic_issues)
-        evaluation.setdefault("reasons", [])
-        evaluation["reasons"].append("Basic deterministic validation found invalid tool calls.")
+        evaluation = {
+            "is_valid": False,
+            "hard_issues": basic_issues,
+            "soft_issues": [],
+            "reasons": [
+                "Deterministic plan validation found execution-blocking issues."
+            ],
+            "revision_suggestions": [
+                "Fix only the listed hard issues and preserve already-valid steps."
+            ],
+        }
+    else:
+        step_config = create_step_config(config, "EvaluatePlanAgent")
+        cfg = ModelConfiguration.from_runnable_config(step_config)
+        complexity_summary = _build_runtime_plan_complexity(
+            get_synthesis_complexity(config)
+        )
+        evaluation, _ = call_and_parse(
+            cfg,
+            _build_plan_evaluation_messages(state, complexity_summary),
+            _parse_plan_evaluation_response,
+            step_name="EvaluatePlanAgent",
+        )
+        if evaluation is None:
+            logger.error("EvaluatePlanAgent returned invalid evaluation JSON")
+            return build_failure(
+                "EvaluatePlanAgent returned invalid evaluation JSON",
+                **{
+                    "plan": plan,
+                    "plan_evaluation": state.get("plan_evaluation", {}),
+                },
+            )
 
     max_revisions = get_plan_max_revisions(config)
     if not evaluation["is_valid"] and int(state.get("plan_revision_count", 0) or 0) >= max_revisions:
@@ -282,7 +286,7 @@ def evaluate_plan_node(state: AgentState, config: RunnableConfig):
         return build_failure(
             f"EvaluatePlanAgent rejected plan after max_plan_revisions={max_revisions}",
             **{
-                "plan": state.get("plan", []),
+                "plan": plan,
                 "plan_evaluation": evaluation,
                 "plan_is_valid": False,
                 "max_plan_revisions": max_revisions,
@@ -454,10 +458,12 @@ def mock_tools_node(state: AgentState, config: RunnableConfig):
             max_revisions = get_plan_max_revisions(config)
             evaluation = {
                 "is_valid": False,
+                "hard_issues": [critique_text],
+                "soft_issues": [],
                 "reasons": ["critique_answer rejected the generated answer."],
-                "issues": [critique_text],
                 "revision_suggestions": [
-                    "Use the critique to revise query optimization, retrieval, and evidence processing."
+                    "Revise query optimization, retrieval, and evidence processing "
+                    "while preserving valid plan structure."
                 ],
             }
             if revision_count >= max_revisions:
